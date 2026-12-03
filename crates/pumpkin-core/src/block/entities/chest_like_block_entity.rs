@@ -91,6 +91,18 @@ macro_rules! impl_block_entity_for_chest {
                 Some(self)
             }
 
+            fn on_block_replaced(
+                self: Arc<Self>,
+                world: &Arc<$crate::world::World>,
+                position: &BlockPos,
+            ) {
+                // Vanilla `BlockEntity.preRemoveSideEffects` -> `Containers.dropContents` ->
+                // `RandomizableContainerBlockEntity.getItem` unpacks pending loot before scattering.
+                $crate::block::blocks::chests::unpack_loot_table(world, self.as_ref(), None);
+                let inventory: Arc<dyn pumpkin_inventory::Inventory> = self;
+                world.scatter_inventory(position, &inventory);
+            }
+
             fn is_comparator_dirty(&self) -> bool {
                 self.comparator_dirty
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -563,5 +575,173 @@ mod tests {
             (0..ChestBlockEntity::INVENTORY_SIZE)
                 .all(|slot| chest.get_stack(slot).item.id != Item::GOLD_INGOT.id)
         );
+    }
+
+    fn take_dropped_items(world: &crate::world::World) -> Vec<pumpkin_data::item_stack::ItemStack> {
+        use crate::entity::item::ItemEntity;
+
+        let entities = world.entities.load_full();
+        let mut stacks = Vec::new();
+        for entity in entities.iter() {
+            if let Some(item_entity) = entity.cast_any().downcast_ref::<ItemEntity>() {
+                stacks.push(
+                    item_entity
+                        .get_item_stack()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                );
+                world.remove_entity(entity.as_ref());
+            }
+        }
+        stacks
+    }
+
+    fn chest_loot_nbt(table: &str, seed: i64) -> pumpkin_nbt::compound::NbtCompound {
+        let mut nbt = pumpkin_nbt::compound::NbtCompound::new();
+        nbt.put_string("LootTable", table.to_string());
+        nbt.put_long("LootTableSeed", seed);
+        nbt
+    }
+
+    #[tokio::test]
+    async fn breaking_unopened_loot_chest_drops_loot_in_creative_and_survival()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::block::entities::BlockEntity;
+        use crate::block::entities::chest::ChestBlockEntity;
+        use crate::block::entities::trapped_chest::TrappedChestBlockEntity;
+        use crate::entity::ai::test_support;
+        use pumpkin_data::data_component_impl::ContainerLootImpl;
+        use pumpkin_data::item::Item;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+        use pumpkin_world::world::BlockFlags;
+
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let place_flags = BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE;
+
+        // Creative break (`SKIP_DROPS`) of a lazy structure chest still drops its unpacked loot
+        // without dropping the chest block item itself.
+        let creative_pos = BlockPos::new(2, 64, 2);
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk
+            .section
+            .set_block_absolute_y(2, 64, 2, Block::CHEST.default_state.id);
+        let mut pending_nbt = chest_loot_nbt("minecraft:chests/nether_bridge", 42);
+        pending_nbt.put_string("id", ChestBlockEntity::ID.to_string());
+        pending_nbt.put_int("x", creative_pos.0.x);
+        pending_nbt.put_int("y", creative_pos.0.y);
+        pending_nbt.put_int("z", creative_pos.0.z);
+        chunk
+            .pending_block_entities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(creative_pos, pending_nbt);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+
+        assert!(
+            world
+                .break_block(
+                    &creative_pos,
+                    None,
+                    BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS
+                )
+                .is_some()
+        );
+        assert!(world.get_block_entity(&creative_pos).is_none());
+        let creative_drops = take_dropped_items(&world);
+        assert!(!creative_drops.is_empty());
+        assert!(creative_drops.iter().all(|s| s.item.id != Item::CHEST.id));
+
+        // Survival break drops both the unpacked loot and a plain chest without `ContainerLoot`.
+        let survival_pos = BlockPos::new(4, 64, 2);
+        let chest_nbt = chest_loot_nbt("minecraft:chests/end_city_treasure", 7);
+        world.set_block_state(&survival_pos, Block::CHEST.default_state.id, place_flags);
+        world.add_block_entity(std::sync::Arc::new(ChestBlockEntity::from_nbt(
+            &chest_nbt,
+            survival_pos,
+        )));
+        assert!(
+            world
+                .break_block(&survival_pos, None, BlockFlags::NOTIFY_ALL)
+                .is_some()
+        );
+        let survival_drops = take_dropped_items(&world);
+        let chest_drops: Vec<_> = survival_drops
+            .iter()
+            .filter(|s| s.item.id == Item::CHEST.id)
+            .collect();
+        assert_eq!(chest_drops.len(), 1);
+        assert!(
+            chest_drops[0]
+                .get_data_component::<ContainerLootImpl>()
+                .is_none()
+        );
+        assert!(survival_drops.len() > 1);
+
+        // Trapped chests share `impl_block_entity_for_chest!` and also unpack on break.
+        let trapped_pos = BlockPos::new(6, 64, 2);
+        world.set_block_state(
+            &trapped_pos,
+            Block::TRAPPED_CHEST.default_state.id,
+            place_flags,
+        );
+        world.add_block_entity(std::sync::Arc::new(TrappedChestBlockEntity::from_nbt(
+            &chest_nbt,
+            trapped_pos,
+        )));
+        assert!(
+            world
+                .break_block(
+                    &trapped_pos,
+                    None,
+                    BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS
+                )
+                .is_some()
+        );
+        assert!(!take_dropped_items(&world).is_empty());
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacing_unopened_loot_chest_with_skip_callback_drops_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::block::entities::BlockEntity;
+        use crate::block::entities::chest::ChestBlockEntity;
+        use crate::entity::ai::test_support;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+        use pumpkin_world::world::BlockFlags;
+
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+
+        let pos = BlockPos::new(8, 64, 2);
+        world.set_block_state(
+            &pos,
+            Block::CHEST.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        let chest_nbt = chest_loot_nbt("minecraft:chests/nether_bridge", 9);
+        world.add_block_entity(std::sync::Arc::new(ChestBlockEntity::from_nbt(
+            &chest_nbt, pos,
+        )));
+
+        world.set_block_state(
+            &pos,
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_LISTENERS | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
+        );
+        assert!(take_dropped_items(&world).is_empty());
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }
